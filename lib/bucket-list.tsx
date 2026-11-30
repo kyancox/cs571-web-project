@@ -14,6 +14,8 @@ import {
 } from "react";
 import { X } from "lucide-react";
 import { ACTIVITIES } from "./activities";
+import { useAuth } from "./auth";
+import { supabase } from "./supabase";
 
 const VISIBLE_IDS = new Set(ACTIVITIES.map((a) => a.id));
 
@@ -58,7 +60,8 @@ function writeEntries(next: Entries) {
   cachedRaw = raw;
   cachedEntries = next;
   try {
-    window.localStorage.setItem(STORAGE_KEY, raw);
+    if (Object.keys(next).length === 0) window.localStorage.removeItem(STORAGE_KEY);
+    else window.localStorage.setItem(STORAGE_KEY, raw);
   } catch {
     // Storage unavailable (private mode, quota). Keep in-memory state.
   }
@@ -77,13 +80,79 @@ function subscribe(listener: () => void) {
   };
 }
 
+// --- Supabase sync (signed-in users) ---------------------------------------
+
+const TABLE = "bucket_list_entries";
+
+type Row = {
+  activity_id: string;
+  status: Entry["status"];
+  saved_at: string;
+  completed_at: string | null;
+};
+
+function fromRow(r: Row): Entry {
+  return {
+    status: r.status,
+    savedAt: Date.parse(r.saved_at),
+    ...(r.completed_at ? { completedAt: Date.parse(r.completed_at) } : {}),
+  };
+}
+
+function toRow(userId: string, activityId: string, e: Entry) {
+  return {
+    user_id: userId,
+    activity_id: activityId,
+    status: e.status,
+    saved_at: new Date(e.savedAt).toISOString(),
+    completed_at: e.completedAt ? new Date(e.completedAt).toISOString() : null,
+  };
+}
+
+async function fetchRemote(): Promise<Entries> {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("activity_id, status, saved_at, completed_at");
+  if (error) throw error;
+  return Object.fromEntries((data as Row[]).map((r) => [r.activity_id, fromRow(r)]));
+}
+
+async function persist(userId: string, activityId: string, entry: Entry | undefined) {
+  const { error } = entry
+    ? await supabase.from(TABLE).upsert(toRow(userId, activityId, entry))
+    : await supabase.from(TABLE).delete().eq("user_id", userId).eq("activity_id", activityId);
+  if (error) throw error;
+}
+
+/**
+ * Loads the account's list and folds in anything saved locally while signed out.
+ * A local entry wins when the account doesn't have it, or when it's completed
+ * and the account only has it saved. The local list is cleared afterwards.
+ */
+async function syncOnSignIn(userId: string): Promise<Entries> {
+  const remote = await fetchRemote();
+  const local = readEntries();
+  const toUpload = Object.entries(local).filter(([id, e]) => {
+    const r = remote[id];
+    return !r || (e.status === "completed" && r.status === "saved");
+  });
+  if (toUpload.length > 0) {
+    const { error } = await supabase
+      .from(TABLE)
+      .upsert(toUpload.map(([id, e]) => toRow(userId, id, e)));
+    if (error) throw error;
+  }
+  writeEntries(EMPTY);
+  return { ...remote, ...Object.fromEntries(toUpload) };
+}
+
 // --- Context ----------------------------------------------------------------
 
 type Toast = { id: number; message: string; showLink: boolean };
 
 type BucketListContextValue = {
   entries: Entries;
-  /** False during SSR and the first client render, before storage is read. */
+  /** False until the list (local or account) has loaded. */
   hydrated: boolean;
   statusOf: (id: string) => Entry["status"] | undefined;
   save: (id: string, name: string) => void;
@@ -106,12 +175,27 @@ export function useBucketList() {
 const noopSubscribe = () => () => {};
 
 export function BucketListProvider({ children }: { children: ReactNode }) {
-  const entries = useSyncExternalStore(subscribe, readEntries, () => EMPTY);
-  const hydrated = useSyncExternalStore(
+  const { user, loading: authLoading } = useAuth();
+  const userId = user?.id ?? null;
+
+  const localEntries = useSyncExternalStore(subscribe, readEntries, () => EMPTY);
+  const mounted = useSyncExternalStore(
     noopSubscribe,
     () => true,
     () => false,
   );
+  // The signed-in user's list, or null while it loads / when signed out.
+  const [remote, setRemote] = useState<{ userId: string; entries: Entries } | null>(null);
+  const remoteEntries = remote && remote.userId === userId ? remote.entries : null;
+
+  const entries = userId ? (remoteEntries ?? EMPTY) : localEntries;
+  const entriesRef = useRef(entries);
+  useEffect(() => {
+    entriesRef.current = entries;
+  }, [entries]);
+
+  const hydrated = mounted && !authLoading && (!userId || remoteEntries !== null);
+
   const [toast, setToast] = useState<Toast | null>(null);
   const toastId = useRef(0);
 
@@ -121,34 +205,69 @@ export function BucketListProvider({ children }: { children: ReactNode }) {
   }, []);
   const dismissToast = useCallback(() => setToast(null), []);
 
-  const update = useCallback((fn: (prev: Entries) => Entries) => {
-    writeEntries(fn(readEntries()));
-  }, []);
+  const reload = useCallback(
+    (id: string) => {
+      fetchRemote()
+        .then((entries) => setRemote({ userId: id, entries }))
+        .catch(() => showToast("Couldn't load your list. Refresh to try again.", false));
+    },
+    [showToast],
+  );
+
+  // Load the account's list whenever someone signs in.
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    syncOnSignIn(userId)
+      .then((entries) => {
+        if (!cancelled) setRemote({ userId, entries });
+      })
+      .catch(() => {
+        if (!cancelled) reload(userId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, reload]);
+
+  /** Sets (or clears) one entry, locally or on the account. */
+  const setEntry = useCallback(
+    (id: string, next: Entry | undefined) => {
+      if (!userId) {
+        const copy = { ...readEntries() };
+        if (next) copy[id] = next;
+        else delete copy[id];
+        writeEntries(copy);
+        return;
+      }
+      setRemote((prev) => {
+        if (!prev || prev.userId !== userId) return prev;
+        const copy = { ...prev.entries };
+        if (next) copy[id] = next;
+        else delete copy[id];
+        return { userId, entries: copy };
+      });
+      persist(userId, id, next).catch(() => {
+        showToast("Couldn't save that change. Please try again.", false);
+        reload(userId);
+      });
+    },
+    [userId, showToast, reload],
+  );
 
   const save = useCallback(
     (id: string, name: string) => {
-      update((prev) =>
-        prev[id] ? prev : { ...prev, [id]: { status: "saved", savedAt: Date.now() } },
-      );
+      if (!entriesRef.current[id]) setEntry(id, { status: "saved", savedAt: Date.now() });
       showToast(`${name} saved to your list`);
     },
-    [update, showToast],
+    [setEntry, showToast],
   );
 
-  const remove = useCallback(
-    (id: string) => {
-      update((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-    },
-    [update],
-  );
+  const remove = useCallback((id: string) => setEntry(id, undefined), [setEntry]);
 
   const toggleSaved = useCallback(
     (id: string, name: string) => {
-      if (readEntries()[id]) {
+      if (entriesRef.current[id]) {
         remove(id);
         showToast(`${name} removed from your list`, false);
       } else {
@@ -161,23 +280,21 @@ export function BucketListProvider({ children }: { children: ReactNode }) {
   const complete = useCallback(
     (id: string) => {
       const now = Date.now();
-      update((prev) => ({
-        ...prev,
-        [id]: { status: "completed", savedAt: prev[id]?.savedAt ?? now, completedAt: now },
-      }));
+      setEntry(id, {
+        status: "completed",
+        savedAt: entriesRef.current[id]?.savedAt ?? now,
+        completedAt: now,
+      });
     },
-    [update],
+    [setEntry],
   );
 
   const uncomplete = useCallback(
     (id: string) => {
-      update((prev) =>
-        prev[id]
-          ? { ...prev, [id]: { status: "saved", savedAt: prev[id].savedAt } }
-          : prev,
-      );
+      const prev = entriesRef.current[id];
+      if (prev) setEntry(id, { status: "saved", savedAt: prev.savedAt });
     },
-    [update],
+    [setEntry],
   );
 
   const value = useMemo<BucketListContextValue>(() => {

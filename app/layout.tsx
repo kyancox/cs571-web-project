@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import { NavBar } from "@/components/nav-bar";
+import { AuthProvider } from "@/lib/auth";
 import { BucketListProvider } from "@/lib/bucket-list";
 import "./globals.css";
 
@@ -22,13 +23,15 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en" className={`${inter.variable} h-full antialiased`}>
       <body className="flex min-h-full flex-col font-sans">
-        <BucketListProvider>
-          <NavBar />
-          <main className="flex-1">{children}</main>
-          <footer className="border-t border-line py-8 text-center text-sm text-muted">
-            Made for exploring Madison, WI
-          </footer>
-        </BucketListProvider>
+        <AuthProvider>
+          <BucketListProvider>
+            <NavBar />
+            <main className="flex-1">{children}</main>
+            <footer className="border-t border-line py-8 text-center text-sm text-muted">
+              Made for exploring Madison, WI
+            </footer>
+          </BucketListProvider>
+        </AuthProvider>
       </body>
     </html>
   );

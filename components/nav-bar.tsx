@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useAuth } from "@/lib/auth";
 import { useBucketList } from "@/lib/bucket-list";
+import { supabase } from "@/lib/supabase";
 
 const LINKS = [
   { href: "/", label: "Home" },
@@ -21,6 +23,7 @@ function isActive(pathname: string, href: string) {
 export function NavBar() {
   const pathname = usePathname();
   const { savedCount } = useBucketList();
+  const { user, loading } = useAuth();
 
   return (
     <header className="sticky top-0 z-40 border-b border-line bg-surface/90 backdrop-blur">
@@ -61,6 +64,24 @@ export function NavBar() {
           >
             {savedCount} saved
           </Link>
+          {!loading &&
+            (user ? (
+              <button
+                type="button"
+                onClick={() => supabase.auth.signOut()}
+                title={user.email ?? undefined}
+                className="text-[15px] whitespace-nowrap text-ink-soft hover:text-ink sm:text-base"
+              >
+                Log out
+              </button>
+            ) : (
+              <Link
+                href="/login"
+                className="text-[15px] font-semibold whitespace-nowrap text-brand hover:text-brand-hover sm:text-base"
+              >
+                Log in
+              </Link>
+            ))}
         </nav>
       </div>
     </header>
